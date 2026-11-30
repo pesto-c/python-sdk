@@ -11,6 +11,7 @@ process nor hang on one.
 import logging
 import os
 import sys
+import threading
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager, suppress
 from pathlib import Path
@@ -337,16 +338,65 @@ async def _create_platform_compatible_process(
 
     A new session/process group on POSIX, a Job Object on Windows.
     """
+    if _child_can_write_to(errlog):
+        return await _spawn_in_kill_scope(command, args, env, errlog, cwd)
+
+    # Pipe the child's stderr and copy it into errlog from a thread instead.
+    read_fd, write_fd = os.pipe()
+    try:
+        process = await _spawn_in_kill_scope(command, args, env, write_fd, cwd)
+    except BaseException:
+        os.close(read_fd)
+        raise
+    finally:
+        os.close(write_fd)
+    threading.Thread(
+        target=_copy_fd_to_stream, args=(read_fd, errlog), daemon=True, name=_ERRLOG_COPY_THREAD_NAME
+    ).start()
+    return process
+
+
+async def _spawn_in_kill_scope(
+    command: str,
+    args: list[str],
+    env: dict[str, str] | None,
+    stderr: TextIO | int,
+    cwd: Path | str | None,
+) -> ServerProcess:
     if sys.platform == "win32":  # pragma: no cover
-        return await create_windows_process(command, args, env, errlog, cwd)
+        return await create_windows_process(command, args, env, stderr, cwd)
     else:  # pragma: lax no cover
         return await anyio.open_process(
             [command, *args],
             env=env,
-            stderr=errlog,
+            stderr=stderr,
             cwd=cwd,
             start_new_session=True,
         )
+
+
+_ERRLOG_COPY_THREAD_NAME = "mcp-stdio-errlog-copy"
+
+
+def _child_can_write_to(stream: TextIO) -> bool:
+    """Whether output written to the stream's file descriptor ends up in the stream."""
+    # Jupyter's stream reports the kernel's own stderr descriptor, which bypasses the notebook cell.
+    if any(cls.__module__ == "ipykernel.iostream" for cls in type(stream).__mro__):
+        return False
+    try:
+        stream.fileno()
+    except (AttributeError, OSError, ValueError):  # io.UnsupportedOperation is both OSError and ValueError
+        return False
+    return True
+
+
+def _copy_fd_to_stream(fd: int, stream: TextIO) -> None:
+    with os.fdopen(fd, "rb") as pipe:
+        for line in pipe:
+            # Keep draining after a write failure so the server never blocks on a full pipe.
+            with suppress(OSError, ValueError):
+                stream.write(line.decode("utf-8", errors="replace"))
+                stream.flush()
 
 
 async def _aclose_all(*streams: AsyncResource) -> None:

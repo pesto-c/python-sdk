@@ -9,6 +9,7 @@ client<->server round trip is pinned by tests/interaction/transports/test_stdio.
 
 import errno
 import gc
+import io
 import logging
 import math
 import os
@@ -38,6 +39,8 @@ from mcp.client.session import ClientSession
 from mcp.client.stdio import (
     _EXIT_POLL_INTERVAL,
     StdioServerParameters,
+    _child_can_write_to,
+    _copy_fd_to_stream,
     _create_platform_compatible_process,
     _terminate_process_tree,
     stdio_client,
@@ -1456,3 +1459,72 @@ async def test_a_graceful_exit_with_a_surviving_child_leaks_no_pipe_fds(  # prag
         # Subset, not equality: other machinery may close fds, but never open new
         # ones; a leaked pipe fd would show up as an extra entry.
         assert set(os.listdir("/proc/self/fd")) <= baseline
+
+
+def test_child_cannot_write_to_an_in_memory_stream() -> None:
+    assert _child_can_write_to(io.StringIO()) is False
+
+
+def test_child_can_write_to_a_real_file(tmp_path: Path) -> None:
+    with (tmp_path / "errlog.txt").open("w", encoding="utf-8") as errlog:
+        assert _child_can_write_to(errlog) is True
+
+
+def test_child_cannot_write_to_a_notebook_stream_even_with_a_file_descriptor(tmp_path: Path) -> None:
+    class NotebookStream(io.TextIOWrapper):
+        """Stands in for ipykernel's OutStream, which is matched by its defining module."""
+
+    NotebookStream.__module__ = "ipykernel.iostream"
+
+    with NotebookStream((tmp_path / "kernel-stderr.txt").open("wb"), encoding="utf-8") as stream:
+        assert stream.fileno() >= 0
+        assert _child_can_write_to(stream) is False
+
+
+def test_copy_fd_to_stream_copies_bytes_until_eof() -> None:
+    read_fd, write_fd = os.pipe()
+    with os.fdopen(write_fd, "wb") as writer:
+        writer.write("héllo\nworld\n".encode())
+    errlog = io.StringIO()
+
+    _copy_fd_to_stream(read_fd, errlog)
+
+    assert errlog.getvalue() == "héllo\nworld\n"
+
+
+def test_copy_fd_to_stream_keeps_draining_after_errlog_fails() -> None:
+    read_fd, write_fd = os.pipe()
+    payload = b"x" * 200_000  # larger than a pipe buffer, so an undrained pipe would block the writer
+
+    def write_then_close() -> None:
+        with os.fdopen(write_fd, "wb") as writer:
+            writer.write(payload)
+
+    writer_thread = threading.Thread(target=write_then_close)
+    writer_thread.start()
+    closed_errlog = io.StringIO()
+    closed_errlog.close()
+
+    _copy_fd_to_stream(read_fd, closed_errlog)  # must reach EOF rather than block the writer
+    writer_thread.join(timeout=5)
+
+    assert not writer_thread.is_alive()
+
+
+@pytest.mark.anyio
+async def test_spawn_with_in_memory_errlog_starts_and_exits_cleanly() -> None:
+    server = "import sys; sys.stderr.write('in-memory errlog marker\\n')"
+
+    process = await _create_platform_compatible_process(sys.executable, ["-c", server], errlog=io.StringIO())
+    assert isinstance(process, anyio.abc.Process)
+    with anyio.fail_after(10):
+        assert await process.wait() == 0
+    await process.aclose()
+
+
+@pytest.mark.anyio
+async def test_failed_spawn_with_in_memory_errlog_raises_the_spawn_error(tmp_path: Path) -> None:
+    missing = str(tmp_path / "no-such-server")
+
+    with pytest.raises(OSError):
+        await _create_platform_compatible_process(missing, [], errlog=io.StringIO())
